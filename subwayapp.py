@@ -24,7 +24,7 @@ st.sidebar.header("사용일자 선택")
 date = 사용일자.strftime("%Y%m%d")
 
 st.markdown(
-    "<h1 style='text-align:center; color:#17365d;'>서울시 지하철 승하차 인원 분석</h1>",
+    "<h1 style='text-align:center; color:#17365d;'>2팀 팀프로젝트</h1>",
     unsafe_allow_html=True
 )
 

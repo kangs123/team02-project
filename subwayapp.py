@@ -1,263 +1,117 @@
-from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
-from io import BytesIO
+"""기존 Streamlit 실행 경로를 유지한 캠퍼스 생활비 비교 앱."""
 from pathlib import Path
-
+from dataclasses import asdict
 import pandas as pd
-import requests
 import streamlit as st
+from model import Plan, EXAMPLES
 
-st.set_page_config(page_title="요일역 | 2팀", layout="wide")
-st.markdown("""
-<style>
-.block-container {max-width:1180px; padding-top:3.2rem}
-[data-testid="stMetric"] {border:1px solid #93a8b755; border-radius:14px; padding:16px}
-[data-testid="stMetricValue"] {font-size:1.65rem}
-h1 {letter-spacing:-.05em}
-</style>""", unsafe_allow_html=True)
-
-열 = {
-    "USE_YMD": "사용일자",
-    "SBWY_ROUT_LN_NM": "호선명",
-    "SBWY_STNS_NM": "역명",
-    "GTON_TNOPE": "승차총승객수",
-    "GTOFF_TNOPE": "하차총승객수",
-}
-
-@st.cache_data(ttl=900, show_spinner=False)
-def 날짜별_조회(사용일자, 인증키):
-    일자 = 사용일자.strftime("%Y%m%d")
-    자료 = []
-    시작 = 1
-    while True:
-        끝 = 시작 + 999
-        url = f"http://openapi.seoul.go.kr:8088/{인증키}/json/CardSubwayStatsNew/{시작}/{끝}/{일자}"
-        response = requests.get(url, timeout=12)
-        response.raise_for_status()
-        data = response.json()
-        result = data.get("CardSubwayStatsNew")
-        if result is None:
-            코드 = data.get("RESULT", {}).get("CODE")
-            if 코드 == "INFO-200" and 시작 == 1:
-                return pd.DataFrame()
-            raise ValueError("API 응답 오류")
-        행 = result.get("row", [])
-        자료.extend(행)
-        전체 = int(result["list_total_count"])
-        if len(자료) >= 전체:
-            break
-        if not 행:
-            raise ValueError("불완전한 API 응답")
-        시작 += len(행)
-
-    if not 자료:
-        return pd.DataFrame()
-    표 = pd.DataFrame(자료)[list(열)].rename(columns=열)
-    for 이름 in ["승차총승객수", "하차총승객수"]:
-        표[이름] = pd.to_numeric(표[이름], errors="coerce")
-    표["총승객수"] = 표["승차총승객수"] + 표["하차총승객수"]
-    return 표
-
-
-def 하루(일자):
-    try:
-        표 = 날짜별_조회(일자, 인증키)
-        if 표.empty:
-            return None, "자료 미제공"
-        if not 표["사용일자"].astype(str).eq(일자.strftime("%Y%m%d")).all():
-            return None, "조회 날짜 불일치"
-        표 = 표.drop_duplicates()
-        표 = 표[(표["승차총승객수"] >= 0) & (표["하차총승객수"] >= 0)]
-        return 표.groupby(["역명", "호선명"])["총승객수"].sum(min_count=1), ""
-    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
-        return None, "통신 또는 인증 오류"
-
-
-def 집계(일별):
-    평일 = 일별.loc[:, [d.weekday() < 5 for d in 일별]].mean(axis=1)
-    주말 = 일별.loc[:, [d.weekday() >= 5 for d in 일별]].mean(axis=1)
-    표 = pd.DataFrame({"평일": 평일, "주말": 주말})
-    표["차이"] = 주말 - 평일
-    표["변화율(%)"] = 표["차이"].div(평일.where(평일 > 0)) * 100
-    표["차이 크기"] = 표["차이"].abs()
-    return 표
-
-
-def 보고서(결과, 기간, 범위, 추천, 기준):
-    from reportlab.pdfgen.canvas import Canvas
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-    from reportlab.pdfbase.ttfonts import TTFont
-    파일 = BytesIO()
-    pdf = Canvas(파일, pagesize=(595, 842))
-    pdf.setTitle("요일역 - 서울 지하철 이용 패턴 분석")
-    경로 = Path("/usr/share/fonts/truetype/nanum/NanumGothic.ttf")
-    if 경로.exists():
-        글꼴 = "NanumGothic"
-        pdfmetrics.registerFont(TTFont(글꼴, str(경로)))
+st.set_page_config(page_title="공강 한 칸 | 자취할까, 통학할까?",page_icon="🏡",layout="wide")
+st.markdown("""<style>
+.block-container{max-width:1190px;padding-top:3.7rem}
+.banner{background:#162e4d;color:white;padding:24px 30px;border-radius:19px;
+background-image:radial-gradient(circle at 92% 120%,#255b68 0 18%,transparent 18.2%),radial-gradient(circle at 92% 120%,#20445e 0 30%,transparent 30.2%)}
+.kicker{font-size:13px;font-weight:700;letter-spacing:2px;color:#9bf2ce}
+.question{font-weight:800;font-size:clamp(25px,3vw,38px);letter-spacing:-1.5px;line-height:1.4;margin:6px 0}
+.subline{font-size:15px;color:#e0eaf2}
+[data-testid="stMetric"]{border:1px solid #8794a754;border-radius:14px;padding:12px 16px}
+[data-testid="stMetricValue"]{font-size:clamp(18px,2.2vw,29px);font-weight:700}
+.answer{padding:18px 22px;background:#e1f6ef;color:#124c45;border-left:5px solid #108471;border-radius:10px;margin:0 0 4px}
+.answer strong{font-size:21px}.answer.home{background:#e6efff;color:#18417e;border-color:#416bc2}
+.grid{display:grid;grid-template-columns:1.3fr repeat(5,1fr);gap:4px;text-align:center;font-size:clamp(11px,1.2vw,15px)}
+.grid span{padding:10px 0;border-radius:6px;align-content:center}
+</style>""",unsafe_allow_html=True)
+labels=['주당 등교일','수업 주수','월세 납부 개월','본가 편도(분)','자취 편도(분)','본가 편도(원)','자취 편도(원)','월세(원)','월 관리비·공과금(원)','월 추가 생활비(원)','일회성 지출(원)','시간 가치(원/시간)']
+def load_example(p):
+    st.session_state.update(asdict(p))
+if 'days' not in st.session_state:
+    load_example(Plan())
+def num(key,label,step,low=0,high=10000000):
+    return st.number_input(label,min_value=low,max_value=high,step=step,key=key)
+with st.sidebar:
+    st.header("내 조건 설정")
+    st.slider("일주일에 며칠 등교하나요?",1,7,key="days")
+    st.slider("본가 → 학교 편도 (분)",0,240,key="home",step=5)
+    num("rent","월세 (원)",10000)
+    num("value","내 시간 1시간의 가치 (원)",1000,0,100000)
+    st.caption("현금만 비교하려면 0원으로 설정하세요.")
+    with st.expander("학기와 이동 조건"):
+        num("weeks","수업 주수",1,1,52)
+        num("months","월세 납부 개월",1,1,24)
+        num("room","자취방 → 학교 편도 (분)",5,0,240)
+        num("fare","본가 편도 교통비 (원)",100,0,100000)
+        num("near","자취 편도 교통비 (원)",100,0,100000)
+    with st.expander("관리비와 생활비"):
+        num("fees","월 관리비·공과금 (원)",10000)
+        num("extra","본가 대비 월 추가 생활비 (원)",10000)
+        num("setup","이사 등 일회성 비용 (원)",10000)
+    st.button("기본값 복원",on_click=load_example,args=(Plan(),),use_container_width=True)
+    st.caption("인공지능과 디지털 사고 · 2팀")
+p=Plan(**{k:st.session_state[k] for k in asdict(Plan())})
+r=p.result()
+def won(v):
+    return f"{v:,.0f}원"
+def diff(v):
+    return "동일" if v==0 else ("자취" if v>0 else "통학")+" "+won(abs(v))+" 유리"
+st.markdown("""<div class="banner"><div class="kicker">공강 한 칸　 /　 CAMPUS 02</div>
+<div class="question">자취할까, 통학할까?</div><div class="subline">등교일을 하루 줄이면 내 선택도 바뀔까? 한 학기의 돈과 시간을 따져 보세요.</div></div>""",unsafe_allow_html=True)
+for col,(name,ex) in zip(st.columns(4),EXAMPLES.items()):
+    col.button(name,on_click=load_example,args=(ex,),use_container_width=True)
+st.caption(f"예시 버튼은 모든 설정을 바꿉니다. 왼쪽 설정에서 직접 수정하세요.　주 {p.days}일 × {p.weeks}주　·　월세 {p.months}개월　·　시간당 {won(p.value)}")
+delta=r['delta']
+hours=r['minutes']/60
+money="현금 지출은 같아요." if not delta else f"{'통학' if delta>0 else '자취'}하면 현금 {won(abs(delta))}을 아껴요."
+time="두 곳의 이동 시간은 같아요." if not hours else f"{'자취' if hours>0 else '통학'}하면 {abs(hours):,.1f}시간을 아껴요."
+st.markdown(f"""<div class="answer {'home' if r['gain']<0 else ''}"><strong>시간까지 고려하면　{diff(r['gain'])}</strong><br>{money} {time}</div>""",unsafe_allow_html=True)
+a,b,c=st.columns(3)
+a.metric("통학 지출",won(r['home_cost']))
+b.metric("자취 지출",won(r['room_cost']))
+c.metric("두 선택이 같아지는 월세",won(r['limit']) if r['limit']>=0 else "0원도 통학 유리")
+tab,sim,detail,help_tab=st.tabs(["내 선택","등교일 × 월세","계산서 저장","프로젝트 설명서"])
+with tab:
+    st.subheader("수업을 하루로 더 모은다면?")
+    if p.days>1:
+        less=p.scenario(days=p.days-1)
+        st.write(f"주 {p.days-1}일이면 **{diff(less['gain'])}**. 자취로 아낄 수 있는 시간은 주 {p.days}일보다 {(r['minutes']-less['minutes'])/60:,.1f}시간 줄어요." if hours>0 else f"주 {p.days-1}일이면 **{diff(less['gain'])}**.")
     else:
-        글꼴 = "HYSMyeongJo-Medium"
-        pdfmetrics.registerFont(UnicodeCIDFont(글꼴))
-
-    def 글(x, y, 문구, 크기=11, 색="#1B3348", 폭=495):
-        pdf.setFillColor(색)
-        길이 = pdfmetrics.stringWidth(문구, 글꼴, 크기)
-        pdf.setFont(글꼴, 크기 * min(1, 폭 / max(길이, 1)))
-        pdf.drawString(x, y, 문구)
-
-    글(48,785,"요일역    /    후보 역 비교",23,"#08766D")
-    글(48,745,f"{기간}    ·    {범위}    ·    {기준}")
-    글(48,703,f"첫 번째 후보    {추천.index[0]}",17)
-    글(48,667,"승차와 하차를 더한 하루 평균입니다. 실제 혼잡도와 다를 수 있습니다.")
-    for x,제목 in zip([48,270,367,464],["역과 호선","평일","주말","주말 - 평일"]):
-        글(x,620,제목,11,"#08766D")
-    for i,(역,행) in enumerate(추천.head(15).iterrows()):
-        y=585-i*30
-        글(48,y,역,폭=210)
-        for x,항목 in zip([270,367,464],["평일","주말","차이"]):
-            글(x,y,f"{행[항목]:,.1f}",폭=86)
-    글(48,105,f"후보 {len(추천)}곳 중 상위 {min(15,len(추천))}곳 표시    /    단위  건")
-    글(48,65,"자료    서울특별시 열린데이터광장 지하철호선별 역별 승하차 인원 정보",9)
-    pdf.save()
-    return 파일.getvalue()
-
-
-st.markdown("<div style='color:#0b9488;font-weight:700;letter-spacing:.12em'>서울 지하철　/　2팀</div>", unsafe_allow_html=True)
-st.title("요일역 · 약속은 어느 역에서?")
-
-st.write("후보 역을 고르면 평일과 주말의 하루 평균 승하차 건수를 비교해 드려요.")
-if st.sidebar.toggle("프로젝트 설명서 보기"):
-    try:
-        설명 = requests.get("https://raw.githubusercontent.com/kangs123/team02-project/main/README.md",timeout=4)
-        설명.raise_for_status()
-        내용 = 설명.content.decode("utf-8-sig")
-        if "요일역" not in 내용:
-            raise ValueError
-    except (requests.RequestException, ValueError):
-        내용 = Path(__file__).with_name("README.md").read_text(encoding="utf-8")
-    st.markdown(내용)
-    st.stop()
-@st.cache_data
-def 기본자료():
-    표 = pd.read_csv(Path(__file__).with_name("november.csv"))
-    표["사용일자"] = pd.to_datetime(표["사용일자"], format="%Y%m%d").dt.date
-    표["건수"] = 표["승차총승객수"] + 표["하차총승객수"]
-    return 표.pivot(index=["역명","호선명"], columns="사용일자", values="건수")
-
-
-st.sidebar.header("분석 조건")
-방식 = st.sidebar.radio("자료 선택", ["2026년 11월 · 4주", "다른 기간 조회"])
-if 방식.startswith("2026"):
-    자료 = 기본자료()
-    구간 = st.sidebar.selectbox("비교 기간",["4주 전체","1주 · 2~8일","2주 · 9~15일","3주 · 16~22일","4주 · 23~29일"])
-    if 구간 != "4주 전체":
-        offset = (int(구간[0])-1)*7
-        자료 = 자료.iloc[:,offset:offset+7]
-    기간 = f"{자료.columns[0]} ~ {자료.columns[-1]}"
-else:
-    오늘 = date.today()
-    with st.sidebar.form("기간"):
-        선택 = st.date_input("기준일이 속한 주부터 분석", 오늘 - timedelta(days=14), max_value=오늘)
-        주수 = st.radio("분석 기간", [1, 2], format_func=lambda x:f"{x}주", horizontal=True)
-        실행 = st.form_submit_button("조회하기", type="primary")
-    if 실행 or "설정" not in st.session_state:
-        st.session_state.설정 = (선택, 주수)
-    선택, 주수 = st.session_state.설정
-    시작일 = 선택 - timedelta(days=선택.weekday())
-    날짜들 = [시작일 + timedelta(days=i) for i in range(주수*7)]
-    기간 = f"{시작일} ~ {날짜들[-1]}"
-
-    if 날짜들[-1] >= 오늘:
-        st.warning("전체 기간이 지난 주를 골라 주세요. 2~3주 전 날짜를 권장합니다.")
-        st.stop()
-    try:
-        인증키 = st.secrets["seoulkey"]
-    except (KeyError, FileNotFoundError):
-        st.error("다른 기간을 조회하려면 Secrets에 seoulkey를 설정해 주세요. 기본 4주 분석은 바로 이용할 수 있습니다.")
-        st.stop()
-    with st.spinner("서울시 일별 승하차 자료를 확인하는 중입니다."):
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            응답 = list(pool.map(하루, 날짜들))
-    오류 = [f"{d} {r[1]}" for d,r in zip(날짜들,응답) if r[0] is None]
-    if 오류:
-        st.warning("전체 기간의 자료가 필요합니다. 더 이전 주를 선택하거나 다시 조회해 주세요.")
-        st.write(" / ".join(오류))
-        if st.button("다시 불러오기"):
-            날짜별_조회.clear()
-            st.rerun()
-        st.stop()
-    자료 = pd.concat([r[0] for r in 응답], axis=1, keys=날짜들)
-st.caption(f"{기간}　|　평일 {sum(d.weekday()<5 for d in 자료.columns)}일 · 주말 {sum(d.weekday()>=5 for d in 자료.columns)}일")
-노선 = st.sidebar.selectbox("호선", ["전체"] + sorted(자료.index.get_level_values(1).unique()))
-if 노선 != "전체":
-    자료 = 자료.loc[자료.index.get_level_values(1)==노선]
-제외 = int(자료.isna().any(axis=1).sum())
-자료 = 자료.dropna()
-if 자료.empty:
-    st.warning("모든 날짜에 집계된 공통 역이 없습니다. 다른 호선이나 기간을 골라 주세요.")
-    st.stop()
-자료.index = [f"{역} ({선})" for 역,선 in 자료.index]
-결과 = 집계(자료)
-평일합, 주말합 = 결과["평일"].sum(), 결과["주말"].sum()
-a,b,c = st.columns(3)
-a.metric("평일 하루 평균",f"{평일합:,.0f}건")
-b.metric("주말 하루 평균",f"{주말합:,.0f}건",f"{주말합-평일합:+,.0f}건")
-c.metric("비교한 역·호선",f"{len(결과):,}개")
-st.caption(f"승차 + 하차 기준  ·  일부 날짜가 빠진 {제외}개 제외  ·  실제 혼잡도는 역 규모와 시간대에 따라 달라집니다.")
-강,홍 = "강남 (2호선)","홍대입구 (2호선)"
-if 방식.startswith("2026") and {강,홍} <= set(결과.index):
-    st.info(f"2호선에서 만난다면? 평일은 홍대입구가 {결과.at[강,'평일']-결과.at[홍,'평일']:,.0f}건, 주말은 강남이 {결과.at[홍,'주말']-결과.at[강,'주말']:,.0f}건 더 적어요. ‘두 역 비교’에서 날짜별로 확인하세요.")
-추천탭, 비교탭, 전체탭 = st.tabs(["약속 장소 고르기","두 역 비교","전체 분석과 저장"])
-with 추천탭:
-    이름 = 결과.index.tolist()
-    초기 = [n for n in 이름 if n.split(" (")[0] in ["강남","잠실(송파구청)","홍대입구","신촌","성수"] and n.endswith(" (2호선)")]
-    if len(초기)<2:
-        초기 = 결과.nlargest(5, "평일").index.tolist()
-    후보 = st.multiselect("비교할 역을 검색하거나 선택하세요", 이름, default=초기, key=f"후보{노선}{기간}")
-    기준들 = {"주말 이용량 적은 순":"주말","평일 이용량 적은 순":"평일","요일 간 차이 작은 순":"차이 크기"}
-    기준 = st.radio("어떤 기준이 중요한가요?", list(기준들),horizontal=True)
-    추천 = 결과.loc[후보].sort_index().sort_values(기준들[기준],kind="stable")
-    if 후보:
-        카드 = st.columns(min(3,len(추천)))
-        for i, (역, 행) in enumerate(추천.head(3).iterrows()):
-            with 카드[i].container(border=True):
-                st.markdown(f"**{i+1}위　{역}**")
-                st.subheader(f"{행[기준들[기준]]:,.0f}건")
-                st.caption(f"{기준들[기준]} 기준　·　평일 대비 주말 {행['차이']:+,.0f}건")
-        if len(추천) > 1:
-            차 = 추천.iloc[1][기준들[기준]] - 추천.iloc[0][기준들[기준]]
-            st.write(f"1위와 2위의 {기준들[기준]} 기준 차이는 **{차:,.1f}건**입니다.")
-        st.bar_chart(추천[["평일","주말"]],stack=False,color=["#24569A","#09867A"])
+        st.write(f"이미 주 1일이에요. 주 2일이면 **{diff(p.scenario(days=2)['gain'])}**.")
+    if r['limit']<0:
+        st.info("월세가 0원이어도 다른 비용과 이동 시간을 합치면 통학이 유리해요.")
     else:
-        st.info("후보 역을 한 곳 이상 골라 주세요.")
-with 비교탭:
-    if len(이름)>=2:
-        옵션 = list(dict.fromkeys([역 for 역 in ["강남 (2호선)", "홍대입구 (2호선)"] if 역 in 후보] + 후보 + 이름))
-        왼쪽,오른쪽 = st.columns(2)
-        A = 왼쪽.selectbox("첫 번째 역",옵션)
-        B = 오른쪽.selectbox("두 번째 역",[n for n in 옵션 if n!=A])
-        추이 = 자료.loc[[A,B]].T
-        추이.index = [d.isoformat() for d in 추이.index]
-        st.line_chart(추이)
-        평일차 = 결과.at[A,"평일"] - 결과.at[B,"평일"]
-        주말차 = 결과.at[A,"주말"] - 결과.at[B,"주말"]
-        if 평일차 * 주말차 < 0:
-            st.info(f"순위가 뒤집힙니다. 평일에는 {A if 평일차 < 0 else B}, 주말에는 {A if 주말차 < 0 else B}의 이용량이 더 적습니다.")
-        st.dataframe(결과.loc[[A,B]].round(1))
-        st.write(f"두 역의 주말 하루 평균 차이는 {abs(결과.at[A,'주말']-결과.at[B,'주말']):,.0f}건입니다.")
-    else:
-        st.info("역이 두 곳 이상인 호선을 선택하세요.")
-with 전체탭:
-    st.write(f"평일보다 주말에 이용량이 늘어난 곳은 {(결과.차이>0).sum()}곳, 줄어든 곳은 {(결과.차이<0).sum()}곳입니다.")
-    최상 = 결과["차이 크기"].idxmax()
-    st.subheader("평일과 주말의 차이가 큰 역")
-    st.write(f"{최상}의 변화 폭이 가장 큽니다. 주말 평균에서 평일 평균을 뺀 값은 {결과.at[최상,'차이']:+,.0f}건입니다.")
-    st.bar_chart(결과.nlargest(10,"차이 크기")["차이"],horizontal=True)
-    정렬 = 결과.sort_values("차이 크기",ascending=False).rename_axis("역·호선").round(2)
-    st.dataframe(정렬)
-    st.download_button("집계표 CSV 저장",정렬.to_csv().encode("utf-8-sig"),"요일역_집계.csv","text/csv")
-    if 후보:
-        st.download_button("선택 결과 PDF 저장",보고서(결과,기간,노선,추천,기준),"요일역_선택결과.pdf","application/pdf")
-    else:
-        st.info("보고서를 받으려면 약속 장소 탭에서 후보를 선택해 주세요.")
-st.caption("인공지능과 디지털 사고 2팀  ·  서울 열린데이터광장 지하철호선별 역별 승하차 인원 정보")
+        st.info(f"다른 조건이 같다면 월세가 약 {won(r['limit'])}보다 낮을 때 자취가 유리해요. 현재 월세는 {won(p.rent)}이에요.")
+    if hours>0 and delta>=0:
+        st.write(f"자취로 이동 시간 1시간을 줄이는 데 드는 추가 지출은 **{won(delta/hours)}**이에요. 내가 정한 시간 가치와 비교해 보세요.")
+    st.caption("시간 가치는 실제 수입이 아닙니다. 돈으로 환산해 보는 개인의 기준입니다.")
+    for label,amount,color in [('본가 통학',r['home_cost'],'#4272c2'),('학교 근처 자취',r['room_cost'],'#108471')]:
+        width=100*amount/max(1,r['home_cost'],r['room_cost'])
+        st.markdown(f'<div>{label}　<b>{won(amount)}</b></div><div style="background:#8997ab30;border-radius:8px"><div style="width:{width}%;background:{color};height:14px;border-radius:8px"></div></div>',unsafe_allow_html=True)
+with sim:
+    st.subheader("어떤 조건에서 선택이 바뀔까?")
+    st.write("칸마다 시간까지 고려해 유리한 쪽과 차액을 표시해요. 단위는 만 원입니다.")
+    start=max(0,p.rent-100000)
+    rents=[start+50000*i for i in range(5)] if p.rent>=100000 else sorted(set([p.rent,0,50000,100000,150000,200000]))[:5]
+    cells='<span>월세 ↓</span>'+''.join(f'<span>주 {i}일</span>' for i in range(1,6))
+    for rent in rents:
+        cells+=f'<span>{rent/10000:g}만</span>'
+        for day in range(1,6):
+            x=p.scenario(days=day,rent=rent)
+            bg='#c8f0e1' if x['gain']>0 else '#dbe8ff' if x['gain']<0 else '#eee'
+            border='outline:2px solid #ed882b;' if (day,rent)==(p.days,p.rent) else ''
+            cells+=f"""<span style="background:{bg};color:#19324c;{border}">{x['winner']}<br>{abs(x['gain'])/10000:,.1f}</span>"""
+    st.markdown('<div class="grid">'+cells+'</div>',unsafe_allow_html=True)
+    st.caption("주 1~5일 비교 · 현재 조건은 주황 테두리로 표시합니다. 주 6~7일은 아래 표에서 확인하세요.")
+    rows=[]
+    for day in range(1,8):
+        x=p.scenario(days=day)
+        rows.append([day,x['winner'],round(x['gain']),round(x['limit']) if x['limit']>=0 else None])
+    st.dataframe(pd.DataFrame(rows,columns=['주당 등교일','유리한 쪽','자취 이점(원)','균형 월세(원)']),hide_index=True)
+    st.caption("자취 이점이 음수이면 통학이 유리하며, 균형 월세가 비어 있으면 월세 0원에서도 통학이 유리합니다.")
+with detail:
+    n=p.days*p.weeks*2
+    chart=pd.DataFrame([['교통비',n*p.fare,n*p.near],['월세',0,p.months*p.rent],['관리비·공과금',0,p.months*p.fees],['추가 생활비',0,p.months*p.extra],['이사 등',0,p.setup],['지출 합계',r['home_cost'],r['room_cost']],['이동 시간 환산액',n*p.home*p.value/60,n*p.room*p.value/60],['총 비교값',r['home_cost']+n*p.home*p.value/60,r['room_cost']+n*p.room*p.value/60]],columns=['항목','통학','자취'])
+    st.dataframe(chart.style.format({'통학':'{:,.0f}원','자취':'{:,.0f}원'}),hide_index=True)
+    st.caption("본가와 자취에서 똑같이 드는 지출은 제외했습니다. 시간 환산액은 현금 합계에 포함되지 않습니다.")
+    csv=chart.to_csv(index=False)+'\n'+pd.DataFrame({'설정':labels,'입력값':list(asdict(p).values())}).to_csv(index=False)
+    st.download_button("내 조건과 계산서 저장 · CSV",csv.encode('utf-8-sig'),'캠퍼스_계산서.csv','text/csv')
+with help_tab:
+    st.markdown(Path(__file__).with_name("README.md").read_text(encoding='utf-8'))
+st.caption("부산 도시철도 어른 카드 운임과 2026년 최저임금을 예시 기준으로 사용했습니다. 월세·생활비·시간표는 가정값입니다.")
